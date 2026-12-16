@@ -20,6 +20,132 @@ public class Assistant extends AccessibilityService implements RecognitionListen
     private boolean listening;
     private final Runnable expire = () -> reset("Expired");
 
+    private Planner session;
+    private String task, history, app;
+    private int steps, width, height;
+    private View marker;
+    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable refresh = new Runnable() {
+        boolean armed;
+        public void run() {
+            if (session!=null && session!=Planner.active) reset("Stopped");
+            boolean ready = Planner.active!=null;
+            if (armed!=ready && session==null && !listening && pending==null) {
+                armed=ready;
+                run.setText(ready ? "Start AI" : "🎙 Freefall");
+            }
+            handler.postDelayed(this,400);
+        }
+    };
+
+    private boolean sameScreen() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        return root!=null && root.getWindowId()==window && app.equals(String.valueOf(root.getPackageName()))
+            && getSystemService(android.os.PowerManager.class).isInteractive()
+            && !getSystemService(android.app.KeyguardManager.class).isKeyguardLocked();
+    }
+
+    private void begin() {
+        if (Planner.active==null || android.os.Build.VERSION.SDK_INT<30) { listen(); return; }
+        session=Planner.active;
+        AccessibilityNodeInfo root=getRootInActiveWindow();
+        if (root==null || getPackageName().contentEquals(String.valueOf(root.getPackageName()))) {
+            session=null; run.setText("Open target app first"); return;
+        }
+        app=String.valueOf(root.getPackageName());
+        history="";
+        steps=0;
+        window=root.getWindowId();
+        task=session.goal;
+        if (task.isEmpty()) listen(); else plan();
+    }
+
+    private boolean valid(Planner p) { return session==p && Planner.active==p; }
+
+    @android.annotation.TargetApi(30)
+    private void plan() {
+        Planner p=session;
+        if (!valid(p) || !sameScreen()) { reset("Screen changed"); return; }
+        if (steps>=8) { reset("Step limit"); return; }
+        bar.removeCallbacks(expire);
+        bar.postDelayed(expire,60000);
+        run.setEnabled(false);
+        run.setText(p.provider+" • "+(steps+1)+"/8");
+        cancel.setVisibility(View.VISIBLE);
+        String goal=task, previous=history;
+        takeScreenshot(0,getMainExecutor(),new TakeScreenshotCallback() {
+            public void onFailure(int error) { if(valid(p)) reset("Capture error "+error); }
+            public void onSuccess(ScreenshotResult result) {
+                android.hardware.HardwareBuffer buffer=result.getHardwareBuffer();
+                try {
+                    if (!valid(p)) return;
+                    if (!sameScreen()) { reset("Screen changed"); return; }
+                    android.graphics.Bitmap raw=android.graphics.Bitmap.wrapHardwareBuffer(buffer,result.getColorSpace());
+                    if (raw==null) { reset("No image"); return; }
+                    width=raw.getWidth(); height=raw.getHeight();
+                    new Thread(() -> {
+                        try {
+                            android.graphics.Bitmap image=raw.copy(android.graphics.Bitmap.Config.ARGB_8888,false);
+                            raw.recycle();
+                            double scale=Math.min(1,1280.0/Math.max(image.getWidth(),image.getHeight()));
+                            android.graphics.Bitmap small=android.graphics.Bitmap.createScaledBitmap(image,(int)(image.getWidth()*scale),(int)(image.getHeight()*scale),true);
+                            java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+                            small.compress(android.graphics.Bitmap.CompressFormat.JPEG,80,bytes);
+                            small.recycle(); image.recycle();
+                            if (Planner.active!=p) return;
+                            String answer=p.next(bytes.toByteArray(),goal,previous);
+                            handler.post(() -> { if(valid(p)) proposal(answer); });
+                        } catch (Exception e) { handler.post(() -> { if(valid(p)) reset("Provider error"); }); }
+                    }).start();
+                } finally { buffer.close(); }
+            }
+        });
+    }
+
+    private int coordinate(String command,int axis) {
+        return Math.round(Integer.parseInt(command.split(" ")[axis])*(axis==1 ? width-1 : height-1)/1000f);
+    }
+
+    private void proposal(String answer) {
+        if (!sameScreen()) { reset("Screen changed"); return; }
+        if (answer.matches("done|stop|HTTP [0-9]{3}")) { reset(answer); return; }
+        if (answer.matches("scroll (up|down)")) { advance(answer); return; }
+        if (answer.matches("tap [0-9]{1,3} [0-9]{1,3}")) {
+            marker=new View(this);
+            marker.setBackgroundColor(0xaaff2345);
+            WindowManager.LayoutParams lp=new WindowManager.LayoutParams(40,40,WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,PixelFormat.TRANSLUCENT);
+            lp.gravity=Gravity.TOP | Gravity.LEFT;
+            lp.x=coordinate(answer,1)-20; lp.y=coordinate(answer,2)-20;
+            wm.addView(marker,lp);
+        } else if (!answer.equals("back")) { reset("Invalid plan"); return; }
+        pending=answer;
+        run.setText(answer.equals("back") ? "Approve Back" : "Tap red point?");
+        run.setEnabled(true);
+    }
+
+    private void clearMarker() {
+        if (marker!=null) { wm.removeView(marker); marker=null; }
+    }
+
+    private void advance(String command) {
+        Planner p=session;
+        if (!valid(p) || !sameScreen()) { reset("Stopped"); return; }
+        clearMarker();
+        pending=null;
+        run.setEnabled(false);
+        run.setText("Checking…");
+        history+=command+"; "; steps++;
+        if (command.startsWith("tap ")) {
+            android.graphics.Path path=new android.graphics.Path();
+            path.moveTo(coordinate(command,1),coordinate(command,2));
+            android.accessibilityservice.GestureDescription gesture=new android.accessibilityservice.GestureDescription.Builder()
+                .addStroke(new android.accessibilityservice.GestureDescription.StrokeDescription(path,0,80)).build();
+            if (!dispatchGesture(gesture,null,null)) { reset("Tap failed"); return; }
+        } else if (!execute(command)) { reset("Action failed"); return; }
+        handler.postDelayed(() -> { if(valid(p)) plan(); },1200);
+    }
+
     protected void onServiceConnected() {
         if (bar != null) return;
         wm = getSystemService(WindowManager.class);
@@ -45,14 +171,20 @@ public class Assistant extends AccessibilityService implements RecognitionListen
         });
         cancel.setOnClickListener(v -> reset("Freefall"));
         run.setOnClickListener(v -> {
-            if (pending == null) listen();
+            if (pending == null) begin();
+            else if (session!=null) advance(pending);
             else reset(execute(pending) ? "Done" : "No unique target or screen changed");
         });
         reset("Freefall");
         wm.addView(bar,lp);
+        handler.post(refresh);
     }
 
     private void reset(String message) {
+        clearMarker();
+        if (session!=null && session==Planner.active) Planner.active=null;
+        session=null;
+        task=null; history=null;
         listening = false;
         pending = null;
         if (speech != null) { speech.destroy(); speech = null; }
@@ -90,6 +222,7 @@ public class Assistant extends AccessibilityService implements RecognitionListen
         List<String> choices = data.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         if (choices == null || choices.isEmpty()) { reset("Try again"); return; }
         String cmd = choices.get(0).trim().toLowerCase(Locale.ROOT).replaceFirst("[.!?]+$", "");
+        if (session!=null && android.os.Build.VERSION.SDK_INT>=30) { task=cmd; plan(); return; }
         if (!cmd.matches("back|home|recents|scroll (up|down)|(tap|click) .+")) {
             reset("Try ‘tap’ + label"); return;
         }
@@ -142,6 +275,7 @@ public class Assistant extends AccessibilityService implements RecognitionListen
     public void onInterrupt() { if (bar!=null) reset("Freefall"); }
     public void onDestroy() {
         if (bar!=null) { reset("Freefall"); wm.removeView(bar); }
+        handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
     public void onError(int error) { if (listening) reset("Speech error " + error); }
