@@ -10,3 +10,4 @@ android {
         versionName '0.1'
     }
 }
+repositories { google(); mavenCentral() }
